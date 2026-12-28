@@ -7,7 +7,7 @@ import { useRouter } from 'next/navigation';
 export const dynamic = "force-dynamic";
 
 export default function AdminPage() {
-  const { userId, getToken } = useAuth();
+  const { userId, isLoaded, getToken } = useAuth();
   const router = useRouter();
 
   const [isAdminAuthenticated, setIsAdminAuthenticated] = useState(false);
@@ -33,12 +33,14 @@ export default function AdminPage() {
         fetch('/api/admin/users', {
           headers: { 'Authorization': `Bearer ${token}` }
         }),
-        fetch(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'}/api/admin/assets?admin_clerk_id=${userId}`)
+        fetch(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'}/api/admin/assets`, {
+          headers: { 'Authorization': `Bearer ${token}` }
+        })
       ]);
       const usersData = await usersRes.json();
       const assetsData = await assetsRes.json();
-      if (usersData.status === 'success') setUsers(usersData.data);
-      if (assetsData.status === 'success') setAssets(assetsData.data);
+      if (usersRes.ok && usersData.status === 'success') setUsers(usersData.data);
+      if (assetsRes.ok && assetsData.status === 'success') setAssets(assetsData.data);
     } catch (err) {
       console.error('Failed to fetch', err);
     } finally {
@@ -47,6 +49,7 @@ export default function AdminPage() {
   }, [getToken]);
 
   useEffect(() => {
+    if (!isLoaded) return;
     const checkRole = async () => {
       if (!userId) {
         setIsLoading(false);
@@ -54,9 +57,12 @@ export default function AdminPage() {
         return;
       }
       try {
-        const res = await fetch(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'}/api/users/${userId}/role`);
+        const token = await getToken();
+        const res = await fetch(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'}/api/users/${userId}/role`, {
+          headers: { 'Authorization': `Bearer ${token}` }
+        });
         const data = await res.json();
-        if (data.status === 'success' && data.role === 'admin') {
+        if (res.ok && data.status === 'success' && data.role === 'admin') {
           setIsAdminAuthenticated(true);
           fetchAdminData();
         } else {
@@ -69,21 +75,22 @@ export default function AdminPage() {
       }
     };
     checkRole();
-  }, [userId, fetchAdminData]);
+  }, [isLoaded, userId, getToken, fetchAdminData]);
 
   const handleRoleChange = async (targetUserId: string, newRole: string) => {
     if (!confirm(`ยืนยันการเปลี่ยนสิทธิ์เป็น ${newRole}?`)) return;
     try {
-      const res = await fetch(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'}/api/admin/users/${targetUserId}/role?admin_clerk_id=${userId}`, {
+      const token = await getToken();
+      const res = await fetch(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'}/api/admin/users/${targetUserId}/role`, {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ new_role: newRole, admin_id: userId })
+        headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}` },
+        body: JSON.stringify({ new_role: newRole })
       });
-      const data = await res.json();
-      if (data.status === 'success') {
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.status === 'success') {
         fetchAdminData();
       } else {
-        alert(data.message || 'Failed to update role');
+        alert(data.message || data.detail || 'Failed to update role');
       }
     } catch {
       alert('Error updating role');
@@ -91,34 +98,49 @@ export default function AdminPage() {
   };
 
   const handleAddAsset = async () => {
-    if (!newAssetTicker || !newAssetMarketCap) return;
+    const cleanTicker = newAssetTicker.trim().toUpperCase();
+    const marketCap = parseInt(newAssetMarketCap, 10);
+    if (!cleanTicker || !Number.isFinite(marketCap) || marketCap <= 0) {
+      alert('กรุณากรอกชื่อหุ้นและ Market Cap ที่เป็นตัวเลขมากกว่า 0');
+      return;
+    }
     try {
-      const res = await fetch(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'}/api/admin/assets?admin_clerk_id=${userId}`, {
+      const token = await getToken();
+      const res = await fetch(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'}/api/admin/assets`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ticker: newAssetTicker.toUpperCase(), market_cap: parseInt(newAssetMarketCap), is_active: true })
+        headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}` },
+        body: JSON.stringify({ ticker: cleanTicker, market_cap: marketCap, is_active: true })
       });
-      const resJson = await res.json();
-      if (resJson.status === 'success') {
+      const resJson = await res.json().catch(() => ({}));
+      if (res.ok && resJson.status === 'success') {
         setNewAssetTicker('');
         setNewAssetMarketCap('');
         fetchAdminData();
       } else {
-        alert('Failed to add asset: ' + resJson.message);
+        alert('Failed to add asset: ' + (resJson.message || resJson.detail || `HTTP ${res.status}`));
       }
     } catch { alert('Error adding asset'); }
   };
 
   const handleUpdateAsset = async (ticker: string) => {
+    const marketCap = parseInt(editMarketCap, 10);
+    if (!Number.isFinite(marketCap) || marketCap <= 0) {
+      alert('กรุณากรอก Market Cap ที่เป็นตัวเลขมากกว่า 0');
+      return;
+    }
     try {
-      const res = await fetch(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'}/api/admin/assets/${ticker}?admin_clerk_id=${userId}`, {
+      const token = await getToken();
+      const res = await fetch(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'}/api/admin/assets/${ticker}`, {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ticker, market_cap: parseInt(editMarketCap), is_active: editIsActive })
+        headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}` },
+        body: JSON.stringify({ ticker, market_cap: marketCap, is_active: editIsActive })
       });
-      if ((await res.json()).status === 'success') {
+      const resJson = await res.json().catch(() => ({}));
+      if (res.ok && resJson.status === 'success') {
         setEditingAsset(null);
         fetchAdminData();
+      } else {
+        alert('Failed to update asset: ' + (resJson.message || resJson.detail || `HTTP ${res.status}`));
       }
     } catch { alert('Error updating asset'); }
   };
@@ -126,8 +148,17 @@ export default function AdminPage() {
   const handleDeleteAsset = async (ticker: string) => {
     if (!confirm(`ยืนยันการลบ ${ticker}?`)) return;
     try {
-      const res = await fetch(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'}/api/admin/assets/${ticker}?admin_clerk_id=${userId}`, { method: 'DELETE' });
-      if ((await res.json()).status === 'success') fetchAdminData();
+      const token = await getToken();
+      const res = await fetch(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'}/api/admin/assets/${ticker}`, {
+        method: 'DELETE',
+        headers: { 'Authorization': `Bearer ${token}` }
+      });
+      const resJson = await res.json().catch(() => ({}));
+      if (res.ok && resJson.status === 'success') {
+        fetchAdminData();
+      } else {
+        alert('Failed to delete asset: ' + (resJson.message || resJson.detail || `HTTP ${res.status}`));
+      }
     } catch { alert('Error deleting asset'); }
   };
 

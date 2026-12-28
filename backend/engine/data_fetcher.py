@@ -128,7 +128,8 @@ class YahooFinanceFetcher:
         พร้อมใช้งาน In-Memory และ Redis Caching (อายุแคช 24 ชั่วโมง)
         """
         tickers_str = ",".join(sorted(tickers))
-        cache_key = f"market_data:{hashlib.md5(tickers_str.encode()).hexdigest()}:{period}"
+        # ✅ ใช้ cache key v3 (TDEX.BK + pairwise covariance >= 52 weeks, no bfill look-ahead bias)
+        cache_key = f"market_data_v3:{hashlib.md5(tickers_str.encode()).hexdigest()}:{period}"
         
         # 1. ตรวจสอบ In-Memory Cache ก่อน (เร็วที่สุด < 1ms)
         if cache_key in _IN_MEMORY_CACHE:
@@ -145,9 +146,9 @@ class YahooFinanceFetcher:
                 _IN_MEMORY_CACHE[cache_key] = res
                 return res
 
-        # เพิ่ม .BK สำหรับหุ้นไทย และดึงดัชนีตลาด (^SET.BK)
+        # เพิ่ม .BK สำหรับหุ้นไทย และใช้ TDEX.BK (SET50 ETF) เป็นดัชนีตลาดแทน ^SET.BK ที่ Yahoo Finance มีข้อมูลเพียง 1 แถว
         yf_tickers = [f"{t}.BK" for t in tickers]
-        all_tickers = yf_tickers + ["^SET.BK"]
+        all_tickers = yf_tickers + ["TDEX.BK"]
         
         print(f"📥 กำลังดึงข้อมูลราคา {len(tickers)} หุ้น จาก Yahoo Finance...")
         data = yf.download(all_tickers, period=period, interval="1wk", progress=False)
@@ -161,26 +162,31 @@ class YahooFinanceFetcher:
         else:
             prices = data
             
-        # คลีนชื่อคอลัมน์และจัดการค่าว่าง
+        # คลีนชื่อคอลัมน์และจัดการค่าว่าง (ไม่ใช้ bfill() เพื่อเลี่ยง look-ahead bias)
+        # คงหุ้นที่มีข้อมูลผลตอบแทนจริงอย่างน้อย 52 สัปดาห์ (เช่น GULF, TIDLOR, TLI, BANPU, SCB)
         prices.columns = [c.replace(".BK", "") for c in prices.columns]
-        prices = prices.ffill().bfill().dropna(axis=1)
+        prices = prices.ffill()
+        returns = prices.pct_change(fill_method=None)
+        valid_cols = [c for c in returns.columns if c != "TDEX" and returns[c].notna().sum() >= 52]
         
-        # คำนวณ Returns
-        returns = prices.pct_change().dropna()
+        # 1. คำนวณ Covariance Matrix (รายปี) แบบ pairwise พร้อมปรับให้เป็น PSD กัน sqrt ค่าติดลบ
+        cov_df = returns[valid_cols].cov(min_periods=26).fillna(0.0) * 52 # type: ignore
+        eigvals, eigvecs = np.linalg.eigh(cov_df.values)
+        if np.min(eigvals) < 0:
+            cov_psd = eigvecs @ np.diag(np.maximum(eigvals, 0.0)) @ eigvecs.T
+            cov_matrix = pd.DataFrame(cov_psd, index=cov_df.index, columns=cov_df.columns)
+        else:
+            cov_matrix = cov_df
         
-        # 1. คำนวณ Covariance Matrix (รายปี)
-        cov_matrix = returns.drop(columns=["^SET"], errors='ignore').cov() * 52 # type: ignore
-        
-        # 2. คำนวณค่า Beta รายตัวเทียบกับดัชนี ^SET
+        # 2. คำนวณค่า Beta รายตัวเทียบกับดัชนี TDEX (SET50 ETF)
         betas = {}
-        if "^SET" in returns.columns:
-            market_var = returns["^SET"].var()
+        if "TDEX" in returns.columns and returns["TDEX"].notna().sum() >= 52 and returns["TDEX"].var() != 0:
             for t in cov_matrix.columns:
-                
-                ticker_series = pd.Series(returns[t])
-                market_series = pd.Series(returns["^SET"])
-                ticker_cov_market = ticker_series.cov(market_series)
-                betas[t] = ticker_cov_market / market_var if market_var != 0 else 1.0
+                aligned = returns[[t, "TDEX"]].dropna()
+                if len(aligned) >= 26 and aligned["TDEX"].var() != 0:
+                    betas[t] = float(aligned[t].cov(aligned["TDEX"]) / aligned["TDEX"].var())
+                else:
+                    betas[t] = 1.0
         else:
             betas = {t: 1.0 for t in cov_matrix.columns}
             

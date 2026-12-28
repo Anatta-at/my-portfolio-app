@@ -29,7 +29,7 @@ const COLORS = [
 
 export default function PortfolioDetailPage() {
   const params = useParams();
-  const { userId } = useAuth();
+  const { userId, getToken } = useAuth();
   const id = params?.id as string;
 
   const [isLoading, setIsLoading] = useState(true);
@@ -86,7 +86,10 @@ export default function PortfolioDetailPage() {
     async function fetchPortfolio() {
       setIsLoading(true);
       try {
-        const res = await fetch(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'}/api/portfolios/${id}?clerk_id=${userId}`);
+        const token = await getToken();
+        const res = await fetch(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'}/api/portfolios/${id}`, {
+          headers: { 'Authorization': `Bearer ${token}` }
+        });
         if (!res.ok) throw new Error('ไม่สามารถโหลดข้อมูลพอร์ตได้');
         const data = await res.json();
 
@@ -129,7 +132,7 @@ export default function PortfolioDetailPage() {
       }
     }
     fetchPortfolio();
-  }, [id]);
+  }, [id, userId, getToken]);
 
   const handleDownloadPDF = async () => {
     if (!dashboardRef.current) return;

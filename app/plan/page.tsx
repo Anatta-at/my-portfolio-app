@@ -5,9 +5,25 @@ import { useRouter } from 'next/navigation';
 import { useAuth } from '@clerk/nextjs';
 import { AlertCircle, X, ArrowRight, Sliders, DollarSign, Clock, CheckCircle2, Database, Calculator, Cpu, LineChart, Save } from 'lucide-react';
 
+const stockSectors: Record<string, string> = {
+  'AOT': 'Industrials', 'AWC': 'Consumer Cyclical', 'BANPU': 'Energy', 'BBL': 'Financial Services',
+  'BDMS': 'Healthcare', 'BEM': 'Industrials', 'BH': 'Healthcare', 'BJC': 'Industrials',
+  'BTS': 'Industrials', 'CBG': 'Consumer Defensive', 'CCET': 'Technology', 'CENTEL': 'Consumer Cyclical',
+  'COM7': 'Consumer Cyclical', 'CPALL': 'Consumer Defensive', 'CPF': 'Consumer Defensive',
+  'CPN': 'Real Estate', 'CRC': 'Consumer Cyclical', 'DELTA': 'Industrials', 'EGCO': 'Utilities',
+  'GPSC': 'Utilities', 'GULF': 'Utilities', 'HMPRO': 'Consumer Cyclical', 'IVL': 'Basic Materials',
+  'KBANK': 'Financial Services', 'KKP': 'Financial Services', 'KTB': 'Financial Services',
+  'KTC': 'Financial Services', 'LH': 'Real Estate', 'MINT': 'Consumer Cyclical', 'MTC': 'Financial Services',
+  'OR': 'Energy', 'OSP': 'Consumer Defensive', 'PTT': 'Energy', 'PTTEP': 'Energy',
+  'PTTGC': 'Basic Materials', 'RATCH': 'Utilities', 'SAWAD': 'Financial Services', 'SCB': 'Financial Services',
+  'SCC': 'Industrials', 'SCGP': 'Consumer Cyclical', 'TCAP': 'Financial Services', 'TIDLOR': 'Financial Services',
+  'TISCO': 'Financial Services', 'TLI': 'Financial Services', 'TOP': 'Energy', 'TRUE': 'Communication Services',
+  'TTB': 'Financial Services', 'TU': 'Consumer Defensive', 'WHA': 'Real Estate', 'ADVANC': 'Communication Services'
+};
+
 export default function PlanPage() {
   const router = useRouter();
-  const { userId } = useAuth();
+  const { userId, getToken } = useAuth();
 
   const [isLoading, setIsLoading] = useState(false);
   // ✅ เพิ่มใหม่: Toast Notification state
@@ -82,22 +98,6 @@ export default function PlanPage() {
     { id: 'Technology', label: 'เทคโนโลยี' },
     { id: 'Basic Materials', label: 'วัสดุอุตสาหกรรม' }
   ];
-
-  const stockSectors: Record<string, string> = {
-    'AOT': 'Industrials', 'AWC': 'Consumer Cyclical', 'BANPU': 'Energy', 'BBL': 'Financial Services',
-    'BDMS': 'Healthcare', 'BEM': 'Industrials', 'BH': 'Healthcare', 'BJC': 'Industrials',
-    'BTS': 'Industrials', 'CBG': 'Consumer Defensive', 'CCET': 'Technology', 'CENTEL': 'Consumer Cyclical',
-    'COM7': 'Consumer Cyclical', 'CPALL': 'Consumer Defensive', 'CPF': 'Consumer Defensive',
-    'CPN': 'Real Estate', 'CRC': 'Consumer Cyclical', 'DELTA': 'Industrials', 'EGCO': 'Utilities',
-    'GPSC': 'Utilities', 'GULF': 'Utilities', 'HMPRO': 'Consumer Cyclical', 'IVL': 'Basic Materials',
-    'KBANK': 'Financial Services', 'KKP': 'Financial Services', 'KTB': 'Financial Services',
-    'KTC': 'Financial Services', 'LH': 'Real Estate', 'MINT': 'Consumer Cyclical', 'MTC': 'Financial Services',
-    'OR': 'Energy', 'OSP': 'Consumer Defensive', 'PTT': 'Energy', 'PTTEP': 'Energy',
-    'PTTGC': 'Basic Materials', 'RATCH': 'Utilities', 'SAWAD': 'Financial Services', 'SCB': 'Financial Services',
-    'SCC': 'Industrials', 'SCGP': 'Consumer Cyclical', 'TCAP': 'Financial Services', 'TIDLOR': 'Financial Services',
-    'TISCO': 'Financial Services', 'TLI': 'Financial Services', 'TOP': 'Energy', 'TRUE': 'Communication Services',
-    'TTB': 'Financial Services', 'TU': 'Consumer Defensive', 'WHA': 'Real Estate', 'ADVANC': 'Communication Services'
-  };
 
   useEffect(() => {
     fetch(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'}/api/assets`)
@@ -275,9 +275,10 @@ export default function PlanPage() {
           setLoadingStep(prev => (prev < 4 ? prev + 1 : prev));
         }, 1200);
 
+        const token = await getToken();
         const response = await fetch(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'}/api/optimize`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}` },
           body: JSON.stringify({
             user_id: userId, portfolio_name: formData.portfolioName, target_beta: targetBeta, max_stocks: Number(numStocks),
             max_weight_per_asset: maxWeight / 100,
@@ -413,9 +414,10 @@ export default function PlanPage() {
 
     setIsLoading(true);
     try {
+      const token = await getToken();
       const response = await fetch(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'}/api/portfolios/template`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}` },
         body: JSON.stringify({
           user_id: userId,
           portfolio_name: template.name,

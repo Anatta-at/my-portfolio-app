@@ -7,7 +7,7 @@ import { ThemeToggle } from "./ThemeToggle";
 import { Menu, X } from 'lucide-react';
 
 export default function Navbar() {
-  const { userId, isSignedIn, isLoaded } = useAuth();
+  const { userId, isSignedIn, isLoaded, getToken } = useAuth();
   const [isAdmin, setIsAdmin] = useState(false);
   // ✅ เพิ่มใหม่: state สำหรับ Mobile Menu
   // ก่อน: ไม่มี state นี้เลย เมนูถูก hidden บน mobile โดยไม่มี hamburger
@@ -18,8 +18,11 @@ export default function Navbar() {
     const checkAdmin = async () => {
       if (isSignedIn && userId) {
         try {
+          const token = await getToken();
           const apiUrl = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000';
-          const res = await fetch(`${apiUrl}/api/users/${userId}/role`);
+          const res = await fetch(`${apiUrl}/api/users/${userId}/role`, {
+            headers: { 'Authorization': `Bearer ${token}` }
+          });
           const data = await res.json();
           if (data.status === 'success' && data.role === 'admin') {
             setIsAdmin(true);
@@ -37,7 +40,7 @@ export default function Navbar() {
     if (isLoaded) {
       checkAdmin();
     }
-  }, [isSignedIn, userId, isLoaded]);
+  }, [isSignedIn, userId, isLoaded, getToken]);
 
   return (
     <nav className="fixed top-0 left-0 w-full z-50 bg-[#FAFAF8]/90 dark:bg-[#111110]/90 backdrop-blur-md border-b border-stone-200 dark:border-stone-800 transition-all duration-300">

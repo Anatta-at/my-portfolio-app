@@ -1,6 +1,6 @@
 import { clerkMiddleware, createRouteMatcher } from '@clerk/nextjs/server';
 
-// ✅ เพิ่ม /login, /register และ /admin เข้าไปในรายชื่อ "หน้าสาธารณะ"
+// หน้าสาธารณะ (ไม่ต้องล็อกอิน)
 const isPublicRoute = createRouteMatcher([
   '/', 
   '/login(.*)',    

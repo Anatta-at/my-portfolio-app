@@ -13,7 +13,7 @@ import { useAuth } from '@clerk/nextjs';
 import { usePathname, useRouter } from 'next/navigation';
 
 export default function AdminGuard() {
-  const { userId, isLoaded, isSignedIn } = useAuth();
+  const { userId, isLoaded, isSignedIn, getToken } = useAuth();
   const pathname = usePathname();
   const router = useRouter();
 
@@ -29,8 +29,11 @@ export default function AdminGuard() {
 
     const checkAndRedirectAdmin = async () => {
       try {
+        const token = await getToken();
         const apiUrl = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000';
-        const res = await fetch(`${apiUrl}/api/users/${userId}/role`);
+        const res = await fetch(`${apiUrl}/api/users/${userId}/role`, {
+          headers: { 'Authorization': `Bearer ${token}` }
+        });
         if (!res.ok) return;
         const data = await res.json();
 
@@ -44,7 +47,7 @@ export default function AdminGuard() {
     };
 
     checkAndRedirectAdmin();
-  }, [isLoaded, isSignedIn, userId, pathname, router]);
+  }, [isLoaded, isSignedIn, userId, getToken, pathname, router]);
 
   return null; // Component นี้ไม่ render อะไร
 }
