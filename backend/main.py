@@ -1,51 +1,35 @@
 # backend/main.py
 # pyright: ignore [reportMissingImports, reportMissingModuleSource]
 import os
+import base64
+import datetime
+from datetime import timedelta
+from typing import Dict, Optional, List, Any
+import jwt
+from jwt import PyJWKClient
+import pandas as pd
 from dotenv import load_dotenv
-import json
-import psycopg2
-from dotenv import load_dotenv
-import psycopg2
 
 # โหลด .env จาก parent directory ถ้าจำเป็น
 dotenv_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), '.env')
 load_dotenv(dotenv_path)
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
-from typing import Dict, Optional, List, Any
-import pandas as pd
 
 # ==========================================
 # IMPORT ENGINES (ระบบคำนวณพอร์ตของคุณ)
 # ==========================================
-from engine.data_fetcher import YahooFinanceFetcher, SETDataFetcher
+from engine.data_fetcher import get_db_connection, YahooFinanceFetcher, SETDataFetcher
 from engine.core_optimizer import BlackLittermanEngine, GeneticPortfolioOptimizer
 from analysis.backtester import BacktestEngine
 
 # ==========================================
 # INITIALIZE APP
 # ==========================================
-
-def get_db_connection():
-    # ✅ แก้ไข: ลบ hardcoded password ออก ใช้ os.getenv() ทั้งหมด
-    # ก่อน: password="Heyrose05" ถูกเขียนตรงๆ และปรากฏอยู่บน GitHub
-    # หลัง: อ่านจาก .env file เท่านั้น
-    import os, psycopg2
-    db_url = os.getenv("DATABASE_URL")
-    if db_url:
-        return psycopg2.connect(db_url)
-    return psycopg2.connect(
-        dbname=os.getenv("DB_NAME", "intelliport_db"),
-        user=os.getenv("DB_USER", "admin"),
-        password=os.getenv("DB_PASSWORD", ""),
-        host=os.getenv("DATABASE_HOST", "localhost"),
-        port=os.getenv("DB_PORT", "5432")
-    )
-
-from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
 
 app = FastAPI(
     title="Intelliportfolio Pro (Core Engine)", 
@@ -64,19 +48,72 @@ async def validation_exception_handler(request, exc):
         content={"status": "error", "detail": errors, "message": detailed_msg}
     )
 
-
-# ✅ แก้ไข: จำกัด CORS origins เฉพาะ domain ที่อนุญาต
-# ก่อน: allow_origins=["*"] ยอมให้ทุก domain เรียก API ได้ เสี่ยง CSRF attack
-# หลัง: ระบุ domain ให้ชัดเจน (Vercel + localhost)
-allowed_origins = os.getenv("ALLOWED_ORIGINS", "http://localhost:3000").split(",")
-print("DEBUG: ALLOWED_ORIGINS =", allowed_origins)
+allowed_origins = [o.strip() for o in os.getenv("ALLOWED_ORIGINS", "http://localhost:3000").split(",") if o.strip()]
+if not allowed_origins:
+    allowed_origins = ["http://localhost:3000"]
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=allowed_origins,
+    # เบราว์เซอร์ไม่อนุญาต "*" ร่วมกับ allow_credentials=True
+    allow_credentials="*" not in allowed_origins,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# ==========================================
+# CLERK JWT VERIFICATION
+# ==========================================
+_jwk_client: Optional[PyJWKClient] = None
+
+def _get_clerk_issuer_and_jwks():
+    pk = os.getenv("NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY", "")
+    issuer = os.getenv("CLERK_ISSUER", "").rstrip("/")
+    if not issuer and pk:
+        parts = pk.split("_")
+        if len(parts) >= 3:
+            b64 = parts[2] + "=" * (-len(parts[2]) % 4)
+            try:
+                domain = base64.b64decode(b64).decode("utf-8").rstrip("$")
+                issuer = f"https://{domain}"
+            except Exception:
+                issuer = ""
+    jwks_url = os.getenv("CLERK_JWKS_URL", "") or (f"{issuer}/.well-known/jwks.json" if issuer else "")
+    return issuer, jwks_url
+
+def require_clerk_user(authorization: Optional[str] = Header(default=None)) -> str:
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Missing Bearer token")
+    token = authorization[7:].strip()
+    if not token:
+        raise HTTPException(status_code=401, detail="Empty Bearer token")
+
+    global _jwk_client
+    issuer, jwks_url = _get_clerk_issuer_and_jwks()
+    if not jwks_url:
+        raise HTTPException(status_code=500, detail="Clerk JWKS URL is not configured")
+
+    try:
+        if _jwk_client is None:
+            _jwk_client = PyJWKClient(jwks_url, cache_keys=True)
+        signing_key = _jwk_client.get_signing_key_from_jwt(token)
+        decode_kwargs: Dict[str, Any] = {
+            "algorithms": ["RS256"],
+            "options": {"verify_aud": False},
+        }
+        if issuer:
+            decode_kwargs["issuer"] = issuer
+        payload = jwt.decode(token, signing_key.key, **decode_kwargs)
+        sub = payload.get("sub")
+        if not sub:
+            raise HTTPException(status_code=401, detail="Token missing subject")
+        return str(sub)
+    except HTTPException:
+        raise
+    except jwt.PyJWTError:
+        raise HTTPException(status_code=401, detail="Invalid or expired token")
+    except Exception:
+        raise HTTPException(status_code=401, detail="Failed to verify authentication token")
 
 # ==========================================
 # โครงสร้างรับข้อมูลสำหรับจัดพอร์ต
@@ -175,6 +212,7 @@ def save_portfolio_to_db(clerk_id: str, name: str, beta: float, budget: float, t
         print("⚠️ ข้ามการบันทึก: ไม่พบ Clerk ID")
         return
 
+    conn = None
     try:
         conn = get_db_connection()
         cursor = conn.cursor()
@@ -220,25 +258,25 @@ def save_portfolio_to_db(clerk_id: str, name: str, beta: float, budget: float, t
 
         conn.commit()
         cursor.close()
-        conn.close()
         print(f"✅ บันทึกพอร์ต (ID: {portfolio_id}) ลงฐานข้อมูลสำเร็จ!")
         return portfolio_id
 
     except Exception as e:
+        if conn:
+            conn.rollback()
         print(f"❌ Database Error: {e}")
         return None
+    finally:
+        if conn:
+            conn.close()
 
 # ==========================================
 # API สำหรับจัดการข้อมูล User Sync
 # ==========================================
 @app.post("/api/users/sync")
-def sync_user(req: SyncUserRequest):
-    if not req.clerk_id:
-        raise HTTPException(status_code=400, detail="Missing clerk_id")
+def sync_user(req: SyncUserRequest, current_user: str = Depends(require_clerk_user)):
+    conn = None
     try:
-        # ✅ แก้ไข: เปลี่ยนมาใช้ get_db_connection() แทนเขียน connection ซ้ำ
-        # ก่อน: เขียน psycopg2.connect() พร้อม hardcoded password ซ้ำในฟังก์ชันนี้
-        # หลัง: ใช้ฟังก์ชัน get_db_connection() ที่กำหนดไว้ด้านบนเพียงจุดเดียว
         conn = get_db_connection()
         cursor = conn.cursor()
         cursor.execute("""
@@ -249,20 +287,22 @@ def sync_user(req: SyncUserRequest):
                 email = EXCLUDED.email,
                 full_name = EXCLUDED.full_name,
                 last_login_at = CURRENT_TIMESTAMP;
-        """, (req.clerk_id, req.email, req.full_name))
+        """, (current_user, req.email, req.full_name))
         conn.commit()
         cursor.close()
-        conn.close()
         return {"status": "success"}
     except Exception as e:
         print(f"❌ DB Error in sync_user: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail="Database error")
+    finally:
+        if conn:
+            conn.close()
 
 # ==========================================
 # API สำหรับคำนวณและจัดพอร์ตการลงทุน
 # ==========================================
 @app.post("/api/optimize")
-def optimize_portfolio(req: OptimizeRequest):
+def optimize_portfolio(req: OptimizeRequest, current_user: str = Depends(require_clerk_user)):
     try:
         # 1. ดึงรายชื่อหุ้น SET50 ล่าสุด
         tickers = SETDataFetcher.get_set50_tickers()
@@ -333,11 +373,10 @@ def optimize_portfolio(req: OptimizeRequest):
         
         # 8. ทดสอบย้อนหลัง (Backtest) — ย้ายมาทำก่อนบันทึก DB
         # จำกัดช่วงเวลา Historical Backtest สูงสุดไม่เกิน 5 ปีย้อนหลัง ป้องกันข้อมูลหุ้นขาดช่วงและกราฟหลุดสเกล
-        from datetime import datetime, timedelta
         bt_start = req.start_date
         try:
-            s_dt = datetime.strptime(req.start_date, "%Y-%m-%d")
-            e_dt = datetime.strptime(req.end_date, "%Y-%m-%d")
+            s_dt = datetime.datetime.strptime(req.start_date, "%Y-%m-%d")
+            e_dt = datetime.datetime.strptime(req.end_date, "%Y-%m-%d")
             if (e_dt - s_dt).days > 5 * 365 + 30:
                 bt_start = (e_dt - timedelta(days=5 * 365)).strftime("%Y-%m-%d")
         except Exception:
@@ -350,7 +389,7 @@ def optimize_portfolio(req: OptimizeRequest):
 
         # 🌟 บันทึกข้อมูลลง PostgreSQL หลังจาก Backtest สำเร็จแล้วเท่านั้น 🌟
         port_id = save_portfolio_to_db(
-            clerk_id=req.user_id or "",
+            clerk_id=current_user,
             name=req.portfolio_name or "My Portfolio",
             beta=req.target_beta,
             budget=req.budget or 100000.0,
@@ -361,13 +400,15 @@ def optimize_portfolio(req: OptimizeRequest):
             port_vol=final_vol,
             locked_stocks=req.locked_stocks
         )
+        if not port_id:
+            raise HTTPException(status_code=500, detail="ไม่สามารถบันทึกพอร์ตลงฐานข้อมูลได้")
         
         # 9. ส่งผลลัพธ์กลับไปให้หน้า Dashboard
         return {
             "status": "success",
             "portfolio_id": port_id,
             "metadata": {
-                "user_id": req.user_id,
+                "user_id": current_user,
                 "target_beta": req.target_beta,
                 "budget": req.budget,
                 "target_amount": req.target_amount,
@@ -398,10 +439,10 @@ def optimize_portfolio(req: OptimizeRequest):
 # 🌟 API สำหรับบันทึกพอร์ตสำเร็จรูป (Template) 🌟
 # ==========================================
 @app.post("/api/portfolios/template")
-def create_template_portfolio(req: TemplateRequest):
+def create_template_portfolio(req: TemplateRequest, current_user: str = Depends(require_clerk_user)):
     try:
         port_id = save_portfolio_to_db(
-            clerk_id=req.user_id,
+            clerk_id=current_user,
             name=req.portfolio_name,
             beta=req.target_beta,
             budget=req.budget,
@@ -414,18 +455,20 @@ def create_template_portfolio(req: TemplateRequest):
         )
         if port_id:
             return {"status": "success", "portfolio_id": port_id}
-        else:
-            return {"status": "error", "message": "Failed to save template to database"}
+        raise HTTPException(status_code=500, detail="Failed to save template to database")
+    except HTTPException:
+        raise
     except Exception as e:
         import traceback
         traceback.print_exc()
-        return {"status": "error", "message": str(e)}
+        raise HTTPException(status_code=500, detail="Database error")
 
 # ==========================================
 # 🌟 API สำหรับดึงประวัติพอร์ตการลงทุนทั้งหมด 🌟
 # ==========================================
 @app.get("/api/portfolios")
-def get_user_portfolios(clerk_id: str):
+def get_user_portfolios(current_user: str = Depends(require_clerk_user)):
+    conn = None
     try:
         conn = get_db_connection()
         cursor = conn.cursor()
@@ -435,7 +478,7 @@ def get_user_portfolios(clerk_id: str):
             FROM portfolios
             WHERE clerk_id = %s
             ORDER BY created_at DESC;
-        """, (clerk_id,))
+        """, (current_user,))
         
         rows = cursor.fetchall()
         portfolios = []
@@ -474,36 +517,48 @@ def get_user_portfolios(clerk_id: str):
             })
             
         cursor.close()
-        conn.close()
         return {"status": "success", "portfolios": portfolios}
     except Exception as e:
-        return {"status": "error", "message": str(e)}
+        print(f"❌ DB Error in get_user_portfolios: {e}")
+        raise HTTPException(status_code=500, detail="Database error")
+    finally:
+        if conn:
+            conn.close()
 
 # ==========================================
 # 🌟 API สำหรับดึงข้อมูลรายละเอียดพอร์ตและประมวลผล Backtest 🌟
 # ==========================================
 @app.post("/api/portfolios/delete")
-def delete_portfolios(req: DeletePortfoliosRequest):
+def delete_portfolios(req: DeletePortfoliosRequest, current_user: str = Depends(require_clerk_user)):
+    conn = None
     try:
         conn = get_db_connection()
         cursor = conn.cursor()
         
-        # Verify ownership and delete
+        deleted_count = 0
         for pid in req.portfolio_ids:
-            cursor.execute("DELETE FROM portfolios WHERE id = %s AND clerk_id = %s", (pid, req.clerk_id))
+            cursor.execute("DELETE FROM portfolios WHERE id = %s AND clerk_id = %s", (pid, current_user))
+            deleted_count += cursor.rowcount
             
         conn.commit()
         cursor.close()
-        conn.close()
-        return {"status": "success", "message": "Portfolios deleted successfully"}
+        if deleted_count == 0:
+            raise HTTPException(status_code=404, detail="No matching portfolios found to delete")
+        return {"status": "success", "message": "Portfolios deleted successfully", "deleted_count": deleted_count}
+    except HTTPException:
+        raise
     except Exception as e:
-        return {"status": "error", "message": str(e)}
+        if conn:
+            conn.rollback()
+        print(f"❌ DB Error in delete_portfolios: {e}")
+        raise HTTPException(status_code=500, detail="Database error")
+    finally:
+        if conn:
+            conn.close()
 
 @app.get("/api/portfolios/{portfolio_id}")
-def get_portfolio_details(portfolio_id: int, clerk_id: str = Query(...)):
-    # ✅ แก้ไข: เพิ่มการตรวจสอบ Ownership
-    # ก่อน: ไม่มี parameter clerk_id เลย ใครก็เรียกดูพอร์ตของคนอื่นได้ถ้ารู้ ID
-    # หลัง: บังคับส่ง clerk_id มาด้วย และตรวจว่าพอร์ตนั้นเป็นของ user จริงๆ
+def get_portfolio_details(portfolio_id: int, current_user: str = Depends(require_clerk_user)):
+    conn = None
     try:
         conn = get_db_connection()
         cursor = conn.cursor()
@@ -517,13 +572,11 @@ def get_portfolio_details(portfolio_id: int, clerk_id: str = Query(...)):
         p_row = cursor.fetchone()
         if not p_row:
             cursor.close()
-            conn.close()
             raise HTTPException(status_code=404, detail="Portfolio not found")
         
         # ✅ ตรวจสอบว่าพอร์ตนี้เป็นของ user ที่เรียกมาจริงๆ
-        if p_row[8] != clerk_id:
+        if p_row[8] != current_user:
             cursor.close()
-            conn.close()
             raise HTTPException(status_code=403, detail="Access denied: This portfolio belongs to another user")
             
         prob = p_row[9]
@@ -584,14 +637,12 @@ def get_portfolio_details(portfolio_id: int, clerk_id: str = Query(...)):
             weights_dict[r[0]] = float(r[1])
             
         cursor.close()
-        conn.close()
         
         # 3. รัน Backtest (จำกัดย้อนหลังสูงสุดไม่เกิน 5 ปี เพื่อความแม่นยำของข้อมูล)
         duration_num = p_meta["duration_years"] if p_meta["duration_years"] else 5
         duration_backtest = min(max(duration_num, 1), 5)
-        import datetime
         end_date = datetime.date.today()
-        start_date = end_date - datetime.timedelta(days=duration_backtest * 365)
+        start_date = end_date - timedelta(days=duration_backtest * 365)
         
         bt_engine = BacktestEngine()
         bt_results = bt_engine.run_backtest(
@@ -620,37 +671,43 @@ def get_portfolio_details(portfolio_id: int, clerk_id: str = Query(...)):
             "portfolio": assets,
             "backtest": bt_results
         }
+    except HTTPException:
+        raise
     except Exception as e:
         import traceback
         traceback.print_exc()
-        return {"status": "error", "message": str(e)}
+        raise HTTPException(status_code=500, detail="Failed to load portfolio details")
+    finally:
+        if conn:
+            conn.close()
 
 # ==========================================
 # ADMIN APIs
 # ==========================================
 
 def verify_admin(admin_clerk_id: str) -> bool:
-    """
-    ✅ เพิ่มใหม่: ฟังก์ชันตรวจสอบว่าเป็น Admin จริงไหม ใช้ก่อนทุก admin endpoint
-    ก่อน: ไม่มีการตรวจสอบใดๆ เรียก /api/admin/users ได้จาก URL โดยตรง
-    หลัง: ทุก admin endpoint ต้องผ่านการตรวจสอบนี้ก่อน
-    """
+    conn = None
     try:
         conn = get_db_connection()
         cursor = conn.cursor()
         cursor.execute("SELECT role FROM users WHERE clerk_id = %s", (admin_clerk_id,))
         row = cursor.fetchone()
         cursor.close()
-        conn.close()
         return row is not None and row[0] == "admin"
     except Exception:
         return False
+    finally:
+        if conn:
+            conn.close()
+
+def require_admin(current_user: str = Depends(require_clerk_user)) -> str:
+    if not verify_admin(current_user):
+        raise HTTPException(status_code=403, detail="Unauthorized: Admin access required")
+    return current_user
 
 @app.get("/api/admin/users")
-def get_all_users(admin_clerk_id: str = Query(...)):
-    # ✅ ตรวจสอบว่าเป็น Admin ก่อนดำเนินการ
-    if not verify_admin(admin_clerk_id):
-        raise HTTPException(status_code=403, detail="Unauthorized: Admin access required")
+def get_all_users(admin_user: str = Depends(require_admin)):
+    conn = None
     try:
         conn = get_db_connection()
         cursor = conn.cursor()
@@ -675,31 +732,32 @@ def get_all_users(admin_clerk_id: str = Query(...)):
             })
             
         cursor.close()
-        conn.close()
         return {"status": "success", "data": users}
     except HTTPException:
         raise
     except Exception as e:
         import traceback
         traceback.print_exc()
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail="Database error")
+    finally:
+        if conn:
+            conn.close()
 
 class RoleUpdateRequest(BaseModel):
     new_role: str
-    admin_id: str
+    admin_id: Optional[str] = None
 
 class SyncUsersRequest(BaseModel):
     users: List[Dict[str, Any]]
 
 class AssetRequest(BaseModel):
     ticker: str
-    market_cap: int
+    market_cap: int = Field(gt=0)
     is_active: bool = True
 
 @app.post("/api/admin/users/sync")
-def sync_users_data(req: SyncUsersRequest, admin_clerk_id: str = Query(...)):
-    if not verify_admin(admin_clerk_id):
-        raise HTTPException(status_code=403, detail="Unauthorized: Admin access required")
+def sync_users_data(req: SyncUsersRequest, admin_user: str = Depends(require_admin)):
+    conn = None
     try:
         conn = get_db_connection()
         cursor = conn.cursor()
@@ -712,32 +770,27 @@ def sync_users_data(req: SyncUsersRequest, admin_clerk_id: str = Query(...)):
         
         conn.commit()
         cursor.close()
-        conn.close()
         return {"status": "success", "message": "Users synced successfully"}
     except HTTPException:
         raise
     except Exception as e:
+        if conn:
+            conn.rollback()
         import traceback
         traceback.print_exc()
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail="Database error")
+    finally:
+        if conn:
+            conn.close()
 
 @app.put("/api/admin/users/{target_clerk_id}/role")
-def update_user_role(target_clerk_id: str, req: RoleUpdateRequest):
+def update_user_role(target_clerk_id: str, req: RoleUpdateRequest, admin_user: str = Depends(require_admin)):
+    if req.new_role not in ["user", "admin"]:
+        raise HTTPException(status_code=400, detail="Invalid role")
+    conn = None
     try:
-        if req.new_role not in ["user", "admin"]:
-            return {"status": "error", "message": "Invalid role"}
-            
         conn = get_db_connection()
         cursor = conn.cursor()
-        
-        # Verify the requester is actually an admin
-        cursor.execute("SELECT role FROM users WHERE clerk_id = %s", (req.admin_id,))
-        admin_row = cursor.fetchone()
-        if not admin_row or admin_row[0] != "admin":
-            cursor.close()
-            conn.close()
-            return {"status": "error", "message": "Unauthorized: Only admins can change roles"}
-            
         cursor.execute("""
             INSERT INTO users (clerk_id, role)
             VALUES (%s, %s)
@@ -745,12 +798,18 @@ def update_user_role(target_clerk_id: str, req: RoleUpdateRequest):
             DO UPDATE SET role = EXCLUDED.role;
         """, (target_clerk_id, req.new_role))
         conn.commit()
-        
         cursor.close()
-        conn.close()
         return {"status": "success", "message": f"Role updated to {req.new_role}"}
+    except HTTPException:
+        raise
     except Exception as e:
-        return {"status": "error", "message": str(e)}
+        if conn:
+            conn.rollback()
+        print(f"❌ DB Error in update_user_role: {e}")
+        raise HTTPException(status_code=500, detail="Database error")
+    finally:
+        if conn:
+            conn.close()
 
 # ==========================================
 # 🌟 API สาธารณะสำหรับดึงข้อมูลหุ้นที่เปิดใช้งาน (Public Assets) 🌟
@@ -781,9 +840,8 @@ def get_public_assets():
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.get("/api/admin/assets")
-def get_admin_assets(admin_clerk_id: str = Query(...)):
-    if not verify_admin(admin_clerk_id):
-        raise HTTPException(status_code=403, detail="Unauthorized: Admin access required")
+def get_admin_assets(admin_user: str = Depends(require_admin)):
+    conn = None
     try:
         conn = get_db_connection()
         cursor = conn.cursor()
@@ -796,15 +854,21 @@ def get_admin_assets(admin_clerk_id: str = Query(...)):
                 "is_active": row[2]
             })
         cursor.close()
-        conn.close()
         return {"status": "success", "data": assets}
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        print(f"⚠️ Error fetching admin assets: {e}")
+        raise HTTPException(status_code=500, detail="Database error")
+    finally:
+        if conn:
+            conn.close()
 
 @app.post("/api/admin/assets")
-def add_admin_asset(req: AssetRequest):
+def add_admin_asset(req: AssetRequest, admin_user: str = Depends(require_admin)):
+    clean_ticker = req.ticker.replace(".BK", "").strip().upper()
+    if not clean_ticker:
+        raise HTTPException(status_code=400, detail="Ticker is required")
     conn = None
     try:
         conn = get_db_connection()
@@ -812,18 +876,26 @@ def add_admin_asset(req: AssetRequest):
         cursor.execute("""
             INSERT INTO assets (ticker, market_cap, is_active)
             VALUES (%s, %s, %s)
-        """, (req.ticker, req.market_cap, req.is_active))
+        """, (clean_ticker, req.market_cap, req.is_active))
         conn.commit()
         cursor.close()
         return {"status": "success", "message": "Asset added successfully"}
+    except HTTPException:
+        raise
     except Exception as e:
-        return {"status": "error", "message": str(e)}
+        if conn:
+            conn.rollback()
+        if getattr(e, "pgcode", None) == "23505":
+            raise HTTPException(status_code=409, detail=f"Asset '{clean_ticker}' already exists")
+        print(f"⚠️ Error adding asset: {e}")
+        raise HTTPException(status_code=500, detail="Database error")
     finally:
         if conn:
             conn.close()
 
 @app.put("/api/admin/assets/{ticker}")
-def update_admin_asset(ticker: str, req: AssetRequest):
+def update_admin_asset(ticker: str, req: AssetRequest, admin_user: str = Depends(require_admin)):
+    clean_ticker = ticker.replace(".BK", "").strip().upper()
     conn = None
     try:
         conn = get_db_connection()
@@ -831,56 +903,75 @@ def update_admin_asset(ticker: str, req: AssetRequest):
         cursor.execute("""
             UPDATE assets SET market_cap = %s, is_active = %s
             WHERE ticker = %s
-        """, (req.market_cap, req.is_active, ticker))
+        """, (req.market_cap, req.is_active, clean_ticker))
+        if cursor.rowcount == 0:
+            conn.rollback()
+            cursor.close()
+            raise HTTPException(status_code=404, detail=f"Asset '{clean_ticker}' not found")
         conn.commit()
         cursor.close()
         return {"status": "success", "message": "Asset updated successfully"}
+    except HTTPException:
+        raise
     except Exception as e:
-        return {"status": "error", "message": str(e)}
+        if conn:
+            conn.rollback()
+        print(f"⚠️ Error updating asset: {e}")
+        raise HTTPException(status_code=500, detail="Database error")
     finally:
         if conn:
             conn.close()
 
 @app.delete("/api/admin/assets/{ticker}")
-def delete_admin_asset(ticker: str):
+def delete_admin_asset(ticker: str, admin_user: str = Depends(require_admin)):
+    clean_ticker = ticker.replace(".BK", "").strip().upper()
     conn = None
     try:
         conn = get_db_connection()
         cursor = conn.cursor()
-        cursor.execute("DELETE FROM assets WHERE ticker = %s", (ticker,))
+        cursor.execute("DELETE FROM assets WHERE ticker = %s", (clean_ticker,))
+        if cursor.rowcount == 0:
+            conn.rollback()
+            cursor.close()
+            raise HTTPException(status_code=404, detail=f"Asset '{clean_ticker}' not found")
         conn.commit()
         cursor.close()
         return {"status": "success", "message": "Asset deleted successfully"}
+    except HTTPException:
+        raise
     except Exception as e:
-        return {"status": "error", "message": str(e)}
+        if conn:
+            conn.rollback()
+        print(f"⚠️ Error deleting asset: {e}")
+        raise HTTPException(status_code=500, detail="Database error")
     finally:
         if conn:
             conn.close()
 
 @app.get("/api/users/{clerk_id}/role")
-def get_user_role(clerk_id: str):
+def get_user_role(clerk_id: str, current_user: str = Depends(require_clerk_user)):
+    if clerk_id != current_user and not verify_admin(current_user):
+        raise HTTPException(status_code=403, detail="Access denied")
+    conn = None
     try:
         conn = get_db_connection()
         cursor = conn.cursor()
-        
         cursor.execute("SELECT role FROM users WHERE clerk_id = %s", (clerk_id,))
         row = cursor.fetchone()
-        
         cursor.close()
-        conn.close()
-        
-        if row:
-            return {"status": "success", "role": row[0]}
-        else:
-            return {"status": "success", "role": "user"}
+        return {"status": "success", "role": row[0] if row else "user"}
+    except HTTPException:
+        raise
     except Exception as e:
-        return {"status": "error", "message": str(e)}
+        print(f"⚠️ Error fetching user role: {e}")
+        raise HTTPException(status_code=500, detail="Database error")
+    finally:
+        if conn:
+            conn.close()
 
 # ==========================================
 # API สำหรับดึงข้อมูลภาพรวมตลาดหน้า Landing Page
 # ==========================================
-import datetime
-from datetime import timedelta
 # pyright: ignore [reportMissingImports, reportMissingModuleSource]
 import yfinance as yf
 

@@ -115,8 +115,8 @@ function MarketHighlights() {
                 </div>
               </div>
 
-              <div className="h-16 w-full mt-auto">
-                <ResponsiveContainer width="100%" height="100%">
+              <div className="h-16 w-full min-w-0 mt-auto">
+                <ResponsiveContainer width="100%" height={64} minWidth={0}>
                   <AreaChart data={item.chartData} margin={{ top: 5, right: 0, left: 0, bottom: 0 }}>
                     <defs>
                       <linearGradient id={gradientId} x1="0" y1="0" x2="0" y2="1">

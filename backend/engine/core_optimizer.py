@@ -193,7 +193,7 @@ class GeneticPortfolioOptimizer:
         print("-" * 65)
         print("✅ กระบวนการ Genetic Algorithm เสร็จสมบูรณ์!")
 
-        # ดึงพอร์ตแชมป์ที่ดีที่สุดตลอด 50 รุ่นออกมาเป็น array น้ำหนักหุ้น
+        # ดึงพอร์ตแชมป์ที่ดีที่สุดตลอด ngen รุ่นออกมาเป็น array น้ำหนักหุ้น
         best_w = np.array(hof[0])
         best_w = np.maximum(best_w, 0)  # ตัดน้ำหนักติดลบออก (ไม่มีการ Short Sell)
 
@@ -209,14 +209,27 @@ class GeneticPortfolioOptimizer:
         if locked_indices:
             best_w[locked_indices] = np.maximum(best_w[locked_indices], 0.05)
 
-        # ── Normalize น้ำหนักให้รวมกันได้ 100% พอดี ──
+        # ── Normalize น้ำหนักให้รวมกันได้ 100% พอดี และรักษาขั้นต่ำหุ้นล็อก 3% หลัง normalize ──
         if np.sum(best_w) > 0:
-            best_w /= np.sum(best_w)  # หารด้วยผลรวม → ทุกตัวรวมกัน = 1.0 (100%)
-            # ตรวจสอบซ้ำว่าหลัง normalize หุ้นที่ล็อกต้องมีน้ำหนักอย่างน้อย 3% เสมอ
+            best_w /= np.sum(best_w)
             if locked_indices:
+                min_floor = min(0.03, 1.0 / len(locked_indices))
+                locked_set = set(locked_indices)
+                unlocked_indices = [i for i in range(len(best_w)) if i not in locked_set and best_w[i] > 0]
                 for l_idx in locked_indices:
-                    if best_w[l_idx] < 0.03:
-                        best_w[l_idx] = 0.03
+                    best_w[l_idx] = max(best_w[l_idx], min_floor)
+                excess = float(np.sum(best_w)) - 1.0
+                if excess > 0:
+                    # หักส่วนเกินตามสัดส่วนจากหุ้นที่ยังเหนือขั้นต่ำ เพื่อไม่ให้หุ้นล็อกหลุดต่ำกว่า min_floor
+                    reducible = np.zeros_like(best_w)
+                    for i in unlocked_indices:
+                        reducible[i] = best_w[i]
+                    for l_idx in locked_indices:
+                        reducible[l_idx] = max(best_w[l_idx] - min_floor, 0.0)
+                    reducible_sum = float(np.sum(reducible))
+                    if reducible_sum > 0:
+                        best_w -= reducible * (excess / reducible_sum)
+                best_w = np.maximum(best_w, 0.0)
                 best_w /= np.sum(best_w)
         else:
             best_w = np.ones(len(tickers)) / len(tickers)  # กรณีพิเศษ: แจกเท่ากันทุกหุ้น

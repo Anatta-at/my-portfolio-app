@@ -7,7 +7,7 @@ import { useRouter } from 'next/navigation';
 import { Plus, ChevronLeft, ChevronRight, MoreHorizontal, ArrowRight, Trash2, TriangleAlert, X, AlertCircle } from 'lucide-react';
 
 export default function HistoryPage() {
-  const { userId, isLoaded } = useAuth();
+  const { userId, isLoaded, getToken } = useAuth();
   const router = useRouter();
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const [portfolios, setPortfolios] = useState<any[]>([]);
@@ -41,7 +41,10 @@ export default function HistoryPage() {
     async function fetchHistory() {
       setIsLoading(true);
       try {
-        const res = await fetch(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'}/api/portfolios?clerk_id=${userId}`);
+        const token = await getToken();
+        const res = await fetch(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'}/api/portfolios`, {
+          headers: { 'Authorization': `Bearer ${token}` }
+        });
         if (!res.ok) throw new Error('ไม่สามารถเชื่อมต่อระบบประวัติพอร์ตลงทุนได้');
         const data = await res.json();
         
@@ -62,12 +65,12 @@ export default function HistoryPage() {
     }
 
     fetchHistory();
-  }, [userId, isLoaded, router]);
+  }, [userId, isLoaded, getToken, router]);
 
   // Filtering and Pagination Logic
   const filteredData = useMemo(() => {
     return portfolios.filter(p => 
-      p.name.toLowerCase().includes(globalFilter.toLowerCase())
+      (p.name || '').toLowerCase().includes(globalFilter.toLowerCase())
     );
   }, [portfolios, globalFilter]);
 
@@ -101,21 +104,23 @@ export default function HistoryPage() {
   const confirmDelete = async () => {
     if (selectedIds.size === 0) return;
     
+    const deletedIds = new Set(selectedIds);
     setIsDeleting(true);
     try {
+      const token = await getToken();
       const res = await fetch(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'}/api/portfolios/delete`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ portfolio_ids: Array.from(selectedIds), clerk_id: userId })
+        headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}` },
+        body: JSON.stringify({ portfolio_ids: Array.from(deletedIds), clerk_id: userId })
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       
-      if (data.status === 'success') {
+      if (res.ok && data.status === 'success') {
         setSelectedIds(new Set());
-        setPortfolios(prev => prev.filter(p => !selectedIds.has(p.id)));
+        setPortfolios(prev => prev.filter(p => !deletedIds.has(p.id)));
         setIsDeleteDialogOpen(false);
       } else {
-        setToast({ message: data.message || 'ลบข้อมูลไม่สำเร็จ', type: 'error' });
+        setToast({ message: data.message || data.detail || 'ลบข้อมูลไม่สำเร็จ', type: 'error' });
       }
     } catch {
       setToast({ message: 'เกิดข้อผิดพลาดในการเชื่อมต่อเซิร์ฟเวอร์', type: 'error' });

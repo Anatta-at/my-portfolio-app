@@ -4,26 +4,30 @@ import { auth } from '@clerk/nextjs/server';
 
 export const dynamic = 'force-dynamic';
 
-export async function GET(req: Request) {
-  const { userId } = await auth();
+export async function GET() {
+  const { userId, getToken } = await auth();
   
   if (!userId) {
-    console.error("Clerk auth() returned null userId. Headers:", req.headers);
     return NextResponse.json({ status: 'error', message: 'Unauthorized' }, { status: 401 });
   }
 
   try {
+    const token = await getToken();
+    const apiBase = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000';
     // 1. Fetch DB users from FastAPI Backend
-    const res = await fetch(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'}/api/admin/users?admin_clerk_id=${userId}`, { cache: 'no-store' });
-    const dbData = await res.json();
+    const res = await fetch(`${apiBase}/api/admin/users`, {
+      headers: { 'Authorization': `Bearer ${token}` },
+      cache: 'no-store'
+    });
+    const dbData = await res.json().catch(() => ({ status: 'error', message: 'Backend error' }));
     
-    if (dbData.status !== 'success') {
-      return NextResponse.json(dbData, { status: 500 });
+    if (!res.ok || dbData.status !== 'success') {
+      return NextResponse.json(dbData, { status: res.ok ? 500 : res.status });
     }
 
-    // 2. Fetch User list from Clerk
+    // 2. Fetch User list from Clerk (default limit is 10)
     const client = await clerkClient();
-    const clerkUsersResponse = await client.users.getUserList();
+    const clerkUsersResponse = await client.users.getUserList({ limit: 100 });
     // In newer clerk sdks, getUserList returns { data: User[], totalCount: number }
     // If it's older it might just return User[] directly. Let's handle both.
     const clerkUsers = Array.isArray(clerkUsersResponse) ? clerkUsersResponse : clerkUsersResponse.data;
@@ -57,9 +61,9 @@ export async function GET(req: Request) {
     
     // 3. Background Sync to FastAPI Database
     try {
-      fetch(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'}/api/admin/users/sync?admin_clerk_id=${userId}`, {
+      fetch(`${apiBase}/api/admin/users/sync`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}` },
         body: JSON.stringify({ users: mergedUsers }),
         cache: 'no-store'
       }).catch(err => console.error("Sync API Error (non-blocking):", err));

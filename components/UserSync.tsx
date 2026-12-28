@@ -1,10 +1,11 @@
 'use client';
 
 import { useEffect, useRef } from 'react';
-import { useUser } from '@clerk/nextjs';
+import { useAuth, useUser } from '@clerk/nextjs';
 
 export default function UserSync() {
   const { user, isLoaded, isSignedIn } = useUser();
+  const { getToken } = useAuth();
   const hasSynced = useRef(false);
 
   useEffect(() => {
@@ -13,11 +14,13 @@ export default function UserSync() {
         try {
           const email = user.primaryEmailAddress?.emailAddress || '';
           const fullName = user.fullName || `${user.firstName || ''} ${user.lastName || ''}`.trim() || null;
+          const token = await getToken();
           
-          await fetch(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'}/api/users/sync`, {
+          const res = await fetch(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'}/api/users/sync`, {
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
+              'Authorization': `Bearer ${token}`,
             },
             body: JSON.stringify({
               clerk_id: user.id,
@@ -26,7 +29,9 @@ export default function UserSync() {
             }),
           });
           
-          hasSynced.current = true;
+          if (res.ok) {
+            hasSynced.current = true;
+          }
         } catch (error) {
           console.error("Error syncing user data:", error);
         }
@@ -34,7 +39,7 @@ export default function UserSync() {
 
       syncUser();
     }
-  }, [isLoaded, isSignedIn, user]);
+  }, [isLoaded, isSignedIn, user, getToken]);
 
   return null; // This component doesn't render anything
 }
